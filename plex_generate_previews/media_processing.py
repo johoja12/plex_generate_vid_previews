@@ -35,6 +35,36 @@ except (ImportError, OSError, Exception):
 from .config import Config
 from .plex_client import retry_plex_call, get_hash_from_database
 
+FFMPEG_PROBE_TIMEOUT = 60
+FFMPEG_STALL_TIMEOUT = 180
+MEDIA_PROCESS_EXIT_TIMEOUT = 5
+
+
+def _stop_media_process(proc):
+    if proc.poll() is not None:
+        return
+    proc.kill()
+    try:
+        proc.wait(timeout=MEDIA_PROCESS_EXIT_TIMEOUT)
+    except subprocess.TimeoutExpired:
+        # A process blocked in a kernel filesystem read may exit only when the read ends.
+        logger.warning(f"Media process {proc.pid} did not exit after being killed")
+
+
+def _run_media_probe(cmd: List[str], timeout: float) -> subprocess.CompletedProcess:
+    # Regular files let us abandon a blocked child without waiting for pipe EOF.
+    with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stdout, \
+         tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as stderr:
+        proc = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=stdout, stderr=stderr)
+        try:
+            returncode = proc.wait(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            _stop_media_process(proc)
+            raise
+        stdout.seek(0)
+        stderr.seek(0)
+        return subprocess.CompletedProcess(cmd, returncode, stdout.read(), stderr.read())
+
 
 def detect_hdr_ffprobe(video_file: str, ffprobe_path: str = "ffprobe", timeout: float = 10.0) -> bool:
     """
@@ -66,14 +96,7 @@ def detect_hdr_ffprobe(video_file: str, ffprobe_path: str = "ffprobe", timeout: 
 
     try:
         start_time = time.time()
-        result = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-            encoding='utf-8',
-            errors='replace'
-        )
+        result = _run_media_probe(cmd, timeout)
         elapsed = time.time() - start_time
 
         if result.returncode != 0:
@@ -121,13 +144,12 @@ def probe_video_duration(video_file: str, ffprobe_path: str, timeout: float = 10
     import math
 
     try:
-        result = subprocess.run(
+        result = _run_media_probe(
             [ffprobe_path, "-v", "error", "-analyzeduration", "5000000",
              "-probesize", "5000000", "-select_streams", "v",
              "-show_entries", "stream=duration:stream_tags=DURATION",
              "-of", "json", video_file],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=timeout,
+            timeout,
         )
         if result.returncode != 0:
             return None
@@ -324,6 +346,7 @@ def heuristic_allows_skip(ffmpeg_path: str, video_file: str,
     Using the first 10 frames of file to decide if -skip_frame:v nokey is safe.
     Uses -err_detect explode + -xerror to bail immediately on the first decode error.
     Returns True if the probe succeeds, else False. Logs a short tail if available.
+    Raises RuntimeError if the probe exceeds its deadline.
 
     Args:
         ffmpeg_path: Path to FFmpeg executable
@@ -362,7 +385,12 @@ def heuristic_allows_skip(ffmpeg_path: str, video_file: str,
         "-frames:v", "10",         # stop as soon as one frame decodes
         "-f", "null", null_sink
     ]
-    proc = subprocess.run(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, encoding='utf-8', errors='replace')
+    try:
+        proc = _run_media_probe(cmd, FFMPEG_PROBE_TIMEOUT)
+    except subprocess.TimeoutExpired as e:
+        raise RuntimeError(
+            f"FFmpeg skip-frame probe timed out after {FFMPEG_PROBE_TIMEOUT}s: {video_file}"
+        ) from e
     elapsed = time.time() - start_time
     ok = (proc.returncode == 0)
     if not ok:
@@ -464,11 +492,9 @@ def generate_images(video_file: str, output_folder: str, gpu: Optional[str],
         import threading
         thread_id = threading.get_ident()
         output_file = os.path.join(tempfile.gettempdir(), f'ffmpeg_output_{os.getpid()}_{thread_id}_{time.time_ns()}.log')
-        proc = subprocess.Popen(args, stderr=open(output_file, 'w', encoding='utf-8'), stdout=subprocess.DEVNULL)
-
-        # Signal that FFmpeg process has started
-        if progress_callback:
-            progress_callback(0, 0, 0, "0.0x", media_file=video_file)
+        last_progress = time.monotonic()
+        furthest_time = 0.0
+        furthest_frame = 0
 
         # Track progress
         total_duration = None
@@ -483,7 +509,11 @@ def generate_images(video_file: str, output_folder: str, gpu: Optional[str],
 
         def speed_capture_callback(progress_percent, current_duration, total_duration_param, speed_value,
                                   remaining_time=None, frame=0, fps=0, q=0, size=0, time_str="00:00:00.00", bitrate=0):
-            nonlocal speed_local, speed_samples
+            nonlocal speed_local, speed_samples, last_progress, furthest_time, furthest_frame
+            if current_duration > furthest_time or frame > furthest_frame:
+                last_progress = time.monotonic()
+                furthest_time = max(furthest_time, current_duration)
+                furthest_frame = max(furthest_frame, frame)
             avg_speed_value = None  # Default to None if not calculated yet
 
             if speed_value and speed_value != "0.0x":
@@ -522,8 +552,16 @@ def generate_images(video_file: str, output_folder: str, gpu: Optional[str],
                 progress_callback(progress_percent, current_duration, total_duration_param, speed_value,
                                 remaining_time, frame, fps, q, size, time_str, bitrate, media_file=video_file, avg_speed=avg_speed_value)
 
-        time.sleep(0.02)
+        proc = None
         try:
+            with open(output_file, 'w', encoding='utf-8') as stderr:
+                proc = subprocess.Popen(
+                    args, stdin=subprocess.DEVNULL, stderr=stderr, stdout=subprocess.DEVNULL
+                )
+            if progress_callback:
+                progress_callback(0, 0, 0, "0.0x", media_file=video_file)
+
+            time.sleep(0.02)
             while proc.poll() is None:
                 if os.path.exists(output_file):
                     try:
@@ -538,6 +576,10 @@ def generate_images(video_file: str, output_folder: str, gpu: Optional[str],
                                 line_count = len(lines)
                     except (OSError, IOError):
                         pass
+                if time.monotonic() - last_progress >= FFMPEG_STALL_TIMEOUT:
+                    raise RuntimeError(
+                        f"FFmpeg made no thumbnail progress for {FFMPEG_STALL_TIMEOUT}s: {video_file}"
+                    )
                 time.sleep(0.005)
 
             # Process any remaining data
@@ -553,21 +595,15 @@ def generate_images(video_file: str, output_folder: str, gpu: Optional[str],
                                     total_duration = parse_ffmpeg_progress_line(line, total_duration, speed_capture_callback)
                 except (OSError, IOError):
                     pass
-        except SlowProcessingError:
-            # Terminate FFmpeg process if still running
-            if proc.poll() is None:
-                proc.terminate()
-                try:
-                    proc.wait(timeout=5)
-                except subprocess.TimeoutExpired:
-                    proc.kill()
-            # Re-raise to be handled by worker
+        except BaseException:
+            if proc is not None:
+                _stop_media_process(proc)
             raise
-
-        try:
-            os.remove(output_file)
-        except OSError:
-            pass
+        finally:
+            try:
+                os.remove(output_file)
+            except OSError:
+                pass
 
         end_local = time.time()
         seconds_local = round(end_local - start_local, 1)

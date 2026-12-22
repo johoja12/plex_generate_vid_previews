@@ -19,7 +19,7 @@ def test_invalid_utf8_diagnostic_does_not_abort_generation(tmp_path, mock_config
         def poll(self):
             self.calls += 1
             return None if running_poll and self.calls == 1 else 0
-    def popen(args, stderr, stdout):
+    def popen(args, *, stdin, stderr, stdout):
         stderr.buffer.write(b'container diagnostic: \xc5\n')
         stderr.flush()
         (folder / 'img-000001.jpg').write_bytes(b'\xff\xd8\xff\xd9')
@@ -60,11 +60,11 @@ def test_media_availability_is_independent_of_added_timestamp(mock_config, monke
 ])
 def test_expected_duration_uses_only_unambiguous_video_timeline(monkeypatch, streams, expected):
     import json
-    def run(args, **kwargs):
+    def run(args, timeout):
         assert args[args.index('-select_streams') + 1] == 'v'
-        assert kwargs['timeout'] == 10.0
+        assert timeout == 10.0
         return MagicMock(returncode=0, stdout=json.dumps({'streams': streams}))
-    monkeypatch.setattr(mp.subprocess, 'run', run)
+    monkeypatch.setattr(mp, '_run_media_probe', run)
     assert mp.probe_video_duration('/generic/media.mkv', 'ffprobe') == expected
 
 
@@ -72,7 +72,7 @@ def test_expected_duration_uses_only_unambiguous_video_timeline(monkeypatch, str
 def test_video_duration_probe_failure_retains_container_fallback(monkeypatch, error):
     def run(*args, **kwargs):
         raise error
-    monkeypatch.setattr(mp.subprocess, 'run', run)
+    monkeypatch.setattr(mp, '_run_media_probe', run)
     assert mp.probe_video_duration('/generic/media.mkv', 'ffprobe') is None
 
 
@@ -83,7 +83,7 @@ def test_long_subtitle_timeline_does_not_require_extra_video_frames(tmp_path, mo
     monkeypatch.setattr(mp, 'heuristic_allows_skip', lambda *a, **kw: False)
     folder = tmp_path / 'images'
     mock_config.plex_bif_frame_interval = 5
-    def popen(args, stderr, stdout):
+    def popen(args, *, stdin, stderr, stdout):
         stderr.write('Duration: 00:01:40.00\n')
         stderr.flush()
         for i in range(2):
