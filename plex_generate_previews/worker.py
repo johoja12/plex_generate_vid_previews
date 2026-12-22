@@ -529,20 +529,6 @@ class WorkerPool:
         )
         return (True, False)  # Assigned successfully
     
-    def _check_fallback_queue_empty(self) -> bool:
-        """
-        Check if fallback queue is empty without consuming items.
-        
-        Returns:
-            True if queue is empty, False if it has items
-        """
-        try:
-            test_item = self.cpu_fallback_queue.get_nowait()
-            self.cpu_fallback_queue.put(test_item)
-            return False
-        except queue.Empty:
-            return True
-    
     def process_items(self, media_items: List[tuple], config: Config, plex, progress_manager: ProgressManager, title_max_width: int = 20, library_name: str = "", stop_condition=None, fetch_more_items=None, pause_handler=None) -> None:
         """
         Process all media items using available workers.
@@ -729,45 +715,10 @@ class WorkerPool:
                 logger.info("Processing paused/stopped and all workers finished.")
                 break
 
-            # Check exit condition after trying to assign all tasks
-            # Exit only if: main queue empty, all items processed, and fallback queue empty
-            if not media_queue:
-                # Re-check completion one more time (workers might have just finished)
-                for worker in self.workers:
-                    if worker.check_completion():
-                        completed_tasks += 1
-                        progress_manager.update_main_progress(completed_tasks, total_items)
-                
-                # Calculate actual completed count from worker stats (most reliable)
-                actual_completed = sum(worker.completed for worker in self.workers)
-                actual_failed = sum(worker.failed for worker in self.workers)
-                actual_skipped = sum(worker.skipped for worker in self.workers)
-                actual_processed = actual_completed + actual_failed + actual_skipped
+            # Leave finished threads busy until the next iteration publishes their final update.
+            if not media_queue and not self.has_busy_workers() and self.cpu_fallback_queue.empty():
+                break
 
-                # Exit if all items processed (completed, failed, or skipped)
-                if actual_processed >= total_items:
-                    # Give threads time to finish and update is_busy flags
-                    busy_retries = 0
-                    max_busy_retries = 20  # Wait up to 20ms for threads to finish
-                    while self.has_busy_workers() and busy_retries < max_busy_retries:
-                        time.sleep(0.001)  # 1ms delay
-                        for worker in self.workers:
-                            worker.check_completion()
-                        busy_retries += 1
-                    
-                    # After retries, check if we should exit
-                    should_exit = (not self.has_busy_workers() or 
-                                  (busy_retries >= max_busy_retries and actual_processed >= total_items))
-                    
-                    if should_exit:
-                        if busy_retries >= max_busy_retries and actual_processed >= total_items:
-                            # Log that we're exiting after waiting
-                            logger.debug(f"All items processed ({actual_processed}/{total_items}), exiting after {busy_retries} retries")
-                        
-                        # Check fallback queue - if empty, we're done
-                        if self._check_fallback_queue_empty():
-                            break
-            
             # Adaptive sleep to balance responsiveness and CPU usage
             if self.has_busy_workers():
                 time.sleep(0.005)  # 5ms sleep for better responsiveness with multiple workers

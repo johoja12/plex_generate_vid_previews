@@ -364,6 +364,28 @@ class TestWorkerPool:
         total_completed = sum(w.completed for w in pool.workers)
         assert total_completed == 2
     
+    @patch('plex_generate_previews.worker.process_item', return_value=None)
+    def test_fast_task_publishes_final_progress_before_pool_exits(self, mock_process):
+        pool = WorkerPool(gpu_workers=0, cpu_workers=1, selected_gpus=[])
+        worker = pool.workers[0]
+        assign_task = worker.assign_task
+        progress_manager = MagicMock()
+
+        def assign_and_finish(*args, **kwargs):
+            assign_task(*args, **kwargs)
+            worker.current_thread.join(timeout=2)
+            assert not worker.current_thread.is_alive()
+
+        with patch.object(worker, 'assign_task', side_effect=assign_and_finish):
+            pool.process_items([('1', 'Existing preview', 'movie')], MagicMock(), MagicMock(), progress_manager)
+
+        updates = [
+            call.args[1] for call in progress_manager.update_worker.call_args_list
+            if call.args[1].get('item_key') == '1'
+        ]
+        assert updates[-1]['progress_percent'] == 100
+        assert not updates[-1]['is_busy']
+
     def test_worker_pool_has_busy_workers(self):
         """Test detection of busy workers."""
         pool = WorkerPool(gpu_workers=0, cpu_workers=2, selected_gpus=[])
