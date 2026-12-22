@@ -6,12 +6,14 @@ HDR detection, and the complete processing pipeline.
 """
 
 import os
+import subprocess
 import struct
 import tempfile
 import pytest
 from unittest.mock import MagicMock, patch, mock_open, call
 from pathlib import Path
 
+from plex_generate_previews import media_processing
 from plex_generate_previews.media_processing import (
     generate_bif,
     parse_ffmpeg_progress_line,
@@ -197,7 +199,7 @@ class TestFFmpegProgressParsing:
 class TestHeuristicAllowsSkip:
     """Test skip frame heuristic."""
     
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     def test_heuristic_allows_skip_success(self, mock_run, mock_config):
         """Test that heuristic passes when FFmpeg succeeds."""
         mock_run.return_value = MagicMock(returncode=0, stderr="")
@@ -205,7 +207,7 @@ class TestHeuristicAllowsSkip:
         result = heuristic_allows_skip(mock_config.ffmpeg_path, "/test/video.mp4")
         assert result is True
     
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     def test_heuristic_allows_skip_failure(self, mock_run, mock_config):
         """Test that heuristic fails when FFmpeg fails."""
         mock_run.return_value = MagicMock(
@@ -215,6 +217,25 @@ class TestHeuristicAllowsSkip:
         
         result = heuristic_allows_skip(mock_config.ffmpeg_path, "/test/video.mp4")
         assert result is False
+
+
+    def test_probe_timeout_does_not_wait_indefinitely_for_killed_child(self, mock_config):
+        proc = MagicMock()
+        proc.poll.return_value = None
+        proc.wait.side_effect = [
+            subprocess.TimeoutExpired("ffmpeg", media_processing.FFMPEG_PROBE_TIMEOUT),
+            subprocess.TimeoutExpired("ffmpeg", media_processing.MEDIA_PROCESS_EXIT_TIMEOUT),
+        ]
+
+        with patch.object(media_processing.subprocess, "Popen", return_value=proc):
+            with pytest.raises(RuntimeError, match="skip-frame probe timed out"):
+                heuristic_allows_skip(mock_config.ffmpeg_path, "/test/video.mp4")
+
+        proc.kill.assert_called_once_with()
+        assert proc.wait.call_args_list == [
+            call(timeout=media_processing.FFMPEG_PROBE_TIMEOUT),
+            call(timeout=media_processing.MEDIA_PROCESS_EXIT_TIMEOUT),
+        ]
 
 
 class TestDetectCodecError:
@@ -283,10 +304,34 @@ class TestDetectCodecError:
 
 class TestGenerateImages:
     """Test thumbnail generation with FFmpeg."""
+
+    def test_encoding_timeout_requires_advancing_progress(self, temp_dir, mock_config, monkeypatch):
+        proc = MagicMock()
+        proc.poll.return_value = None
+
+        def start_ffmpeg(args, *, stderr, **kwargs):
+            stderr.write("frame=1 time=00:00:05.00 speed=1x\n" * 2)
+            return proc
+
+        timeout = media_processing.FFMPEG_STALL_TIMEOUT
+        spawn = MagicMock(side_effect=start_ffmpeg)
+        clock = iter([0, 10, timeout, timeout + 10])
+        monkeypatch.setattr(media_processing, "detect_hdr_ffprobe", lambda *args, **kwargs: False)
+        monkeypatch.setattr(media_processing, "heuristic_allows_skip", lambda *args: True)
+        monkeypatch.setattr(media_processing.subprocess, "Popen", spawn)
+        monkeypatch.setattr(media_processing.time, "monotonic", lambda: next(clock))
+        monkeypatch.setattr(media_processing.tempfile, "gettempdir", lambda: temp_dir)
+        with pytest.raises(RuntimeError, match="no thumbnail progress"):
+            generate_images("/test/video.mp4", temp_dir, None, None, mock_config)
+
+        spawn.assert_called_once()
+        proc.kill.assert_called_once_with()
+        proc.wait.assert_called_once_with(timeout=media_processing.MEDIA_PROCESS_EXIT_TIMEOUT)
+        assert not list(Path(temp_dir).glob("ffmpeg_output_*.log"))
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
     @patch('time.sleep')
@@ -321,7 +366,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
     @patch('time.sleep')
@@ -352,7 +397,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
     @patch('time.sleep')
@@ -384,7 +429,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
     @patch('time.sleep')
@@ -418,7 +463,7 @@ class TestGenerateImages:
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('plex_generate_previews.media_processing.detect_hdr_ffprobe', return_value=True)
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
     @patch('time.sleep')
@@ -456,7 +501,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.rename')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
@@ -498,7 +543,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('os.path.exists')
     @patch('builtins.open', new_callable=mock_open)
     @patch('time.sleep')
@@ -538,7 +583,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('plex_generate_previews.media_processing.os.rename')
     @patch('plex_generate_previews.media_processing.os.remove')
     @patch('os.path.exists')
@@ -596,7 +641,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('plex_generate_previews.media_processing.os.rename')
     @patch('plex_generate_previews.media_processing.os.remove')
     @patch('os.path.exists')
@@ -657,7 +702,7 @@ class TestGenerateImages:
     
     @patch('plex_generate_previews.media_processing.MediaInfo')
     @patch('subprocess.Popen')
-    @patch('subprocess.run')
+    @patch('plex_generate_previews.media_processing._run_media_probe')
     @patch('plex_generate_previews.media_processing.os.rename')
     @patch('plex_generate_previews.media_processing.os.remove')
     @patch('os.path.exists')
